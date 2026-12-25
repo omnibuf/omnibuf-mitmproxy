@@ -22,11 +22,15 @@ mitmproxy -s omnibuf_mitmproxy.py --set omnibuf_schema=/path/to/schema.json
 mitmweb   -s omnibuf_mitmproxy.py --set omnibuf_schema=/path/to/schema.json
 ```
 
-Install as a Python package (`pip` or `uv`):
+Install as a Python package with `uv`:
 
 ```sh
 uv pip install mitmproxy-omnibuf
-# or
+```
+
+Or with `pip`:
+
+```sh
 pip install mitmproxy-omnibuf
 ```
 
