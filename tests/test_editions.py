@@ -535,3 +535,619 @@ def test_editions_live_protoc_fds_camel_and_snake(tmp_path: Path, edition_str: s
 
     if not tested_any:
         pytest.skip("neither google.protobuf nor buf is installed to serialize protoc FDS to JSON")
+
+
+def _encode_float32(fnum: int, val: float) -> bytes:
+    return _encode_tag(fnum, om.WIRE_FLOAT32) + struct.pack("<f", val)
+
+
+def _encode_float64(fnum: int, val: float) -> bytes:
+    return _encode_tag(fnum, om.WIRE_FLOAT64) + struct.pack("<d", val)
+
+
+def _closed_and_defaults_proto(edition_str: str, pkg: str) -> str:
+    export_kw = "export " if edition_str == "2026" else ""
+    extra = (
+        "option features.default_symbol_visibility = STRICT;\n"
+        if edition_str == "2026"
+        else ""
+    )
+    return f"""edition = "{edition_str}";
+package {pkg};
+{extra}
+{export_kw}enum ClosedColor {{
+  option features.enum_type = CLOSED;
+  CLOSED_COLOR_RED = 1;
+  CLOSED_COLOR_BLUE = 2;
+}}
+
+{export_kw}enum ClosedMapEnum {{
+  option features.enum_type = CLOSED;
+  CLOSED_MAP_ENUM_UNSPECIFIED = 0;
+  CLOSED_MAP_ENUM_PRIMARY = 1;
+}}
+
+{export_kw}enum OpenMode {{
+  OPEN_MODE_UNSPECIFIED = 0;
+  OPEN_MODE_FAST = 7;
+}}
+
+{export_kw}message Config {{
+  int32 timeout_ms = 1 [default = 5000];
+  int64 offset = 2 [default = -42];
+  uint32 retries = 3 [default = 3];
+  bool enabled = 4 [default = true];
+  float neg_zero_f32 = 5 [default = -0.0];
+  double neg_zero_f64 = 6 [default = -0.0];
+  double pos_inf = 7 [default = inf];
+  double neg_inf = 8 [default = -inf];
+  double nan_val = 9 [default = nan];
+  string host = 10 [default = "localhost\\n\\"世界\\""];
+  bytes magic = 11 [default = "\\x00\\xff\\xfe"];
+  ClosedColor color = 12;
+  ClosedColor explicit_color = 13 [default = CLOSED_COLOR_BLUE];
+  OpenMode mode = 14 [default = OPEN_MODE_FAST];
+  repeated ClosedColor palette = 15;
+  map<string, ClosedMapEnum> labels = 16;
+}}
+"""
+
+
+def _assert_closed_and_defaults_rendering(schema: om.SchemaOverlay, pkg: str) -> None:
+    cfg_name = f"{pkg}.Config"
+    assert cfg_name in schema.messages
+    assert schema.enums[f"{pkg}.ClosedColor"] == {1: "CLOSED_COLOR_RED", 2: "CLOSED_COLOR_BLUE"}
+    assert schema.enums[f"{pkg}.ClosedMapEnum"] == {
+        0: "CLOSED_MAP_ENUM_UNSPECIFIED",
+        1: "CLOSED_MAP_ENUM_PRIMARY",
+    }
+
+    wire_bytes = b"".join(
+        [
+            _encode_sint(1, 0),
+            _encode_bool(4, False),
+            _encode_float32(5, -0.0),
+            _encode_float64(7, float("inf")),
+            _encode_float64(8, float("-inf")),
+            _encode_float64(9, float("nan")),
+            _encode_sint(12, 1),
+            _encode_sint(13, 99),
+            _encode_sint(14, -5),
+            _encode_array(
+                15,
+                om.WIRE_SINT,
+                [_encode_zigzag_elem(1), _encode_zigzag_elem(2), _encode_zigzag_elem(42)],
+            ),
+            _encode_map(
+                16,
+                om.WIRE_STRING,
+                om.WIRE_SINT,
+                [
+                    (_encode_len_prefixed(b"primary"), _encode_zigzag_elem(1)),
+                    (_encode_len_prefixed(b"future"), _encode_zigzag_elem(77)),
+                ],
+            ),
+        ]
+    )
+    msg = om.decode_message(wire_bytes)
+    text = om.lines_to_text(om.format_message_lines(msg, schema=schema, msg_name=cfg_name))
+    assert "#1 timeout_ms (sint): 0" in text
+    assert "#4 enabled (bool): false" in text
+    assert "#5 neg_zero_f32 (float32): -0" in text
+    assert "#7 pos_inf (float64): inf" in text
+    assert "#8 neg_inf (float64): -inf" in text
+    assert "#9 nan_val (float64): nan" in text
+    assert "#12 color (sint): CLOSED_COLOR_RED (1)" in text
+    assert "#13 explicit_color (sint): 99" in text
+    assert "#14 mode (sint): -5" in text
+    assert "[0] CLOSED_COLOR_RED (1)" in text
+    assert "[1] CLOSED_COLOR_BLUE (2)" in text
+    assert "[2] 42" in text
+    assert '"primary": CLOSED_MAP_ENUM_PRIMARY (1)' in text
+    assert '"future": 77' in text
+
+
+@pytest.mark.parametrize("snake_case", [False, True])
+def test_editions_closed_enums_and_nonzero_defaults_synthetic(snake_case: bool) -> None:
+    k_msg = "message_type" if snake_case else "messageType"
+    k_enum = "enum_type" if snake_case else "enumType"
+    k_nested = "nested_type" if snake_case else "nestedType"
+    k_tname = "type_name" if snake_case else "typeName"
+    k_map_entry = "map_entry" if snake_case else "mapEntry"
+    k_def = "default_value" if snake_case else "defaultValue"
+    pkg = "demo.closed_synth"
+
+    raw = json.dumps(
+        {
+            "file": [
+                {
+                    "name": "cfg.proto",
+                    "package": pkg,
+                    "syntax": "editions",
+                    "edition": "EDITION_2024",
+                    k_enum: [
+                        {
+                            "name": "ClosedColor",
+                            "options": {"features": {k_enum: "CLOSED"}},
+                            "value": [
+                                {"name": "CLOSED_COLOR_RED", "number": 1},
+                                {"name": "CLOSED_COLOR_BLUE", "number": 2},
+                            ],
+                        },
+                        {
+                            "name": "ClosedMapEnum",
+                            "options": {"features": {k_enum: "CLOSED"}},
+                            "value": [
+                                {"name": "CLOSED_MAP_ENUM_UNSPECIFIED", "number": 0},
+                                {"name": "CLOSED_MAP_ENUM_PRIMARY", "number": 1},
+                            ],
+                        },
+                        {
+                            "name": "OpenMode",
+                            "value": [
+                                {"name": "OPEN_MODE_UNSPECIFIED", "number": 0},
+                                {"name": "OPEN_MODE_FAST", "number": 7},
+                            ],
+                        },
+                    ],
+                    k_msg: [
+                        {
+                            "name": "Config",
+                            "field": [
+                                {"name": "timeout_ms", "number": 1, "type": "TYPE_INT32", k_def: "5000"},
+                                {"name": "offset", "number": 2, "type": "TYPE_INT64", k_def: "-42"},
+                                {"name": "retries", "number": 3, "type": "TYPE_UINT32", k_def: "3"},
+                                {"name": "enabled", "number": 4, "type": "TYPE_BOOL", k_def: "true"},
+                                {"name": "neg_zero_f32", "number": 5, "type": "TYPE_FLOAT", k_def: "-0.0"},
+                                {"name": "neg_zero_f64", "number": 6, "type": "TYPE_DOUBLE", k_def: "-0.0"},
+                                {"name": "pos_inf", "number": 7, "type": "TYPE_DOUBLE", k_def: "inf"},
+                                {"name": "neg_inf", "number": 8, "type": "TYPE_DOUBLE", k_def: "-inf"},
+                                {"name": "nan_val", "number": 9, "type": "TYPE_DOUBLE", k_def: "nan"},
+                                {"name": "host", "number": 10, "type": "TYPE_STRING", k_def: 'localhost\n"世界"'},
+                                {"name": "magic", "number": 11, "type": "TYPE_BYTES", k_def: r"\000\377\376"},
+                                {
+                                    "name": "color",
+                                    "number": 12,
+                                    "type": "TYPE_ENUM",
+                                    k_tname: f".{pkg}.ClosedColor",
+                                },
+                                {
+                                    "name": "explicit_color",
+                                    "number": 13,
+                                    "type": "TYPE_ENUM",
+                                    k_tname: f".{pkg}.ClosedColor",
+                                    k_def: "CLOSED_COLOR_BLUE",
+                                },
+                                {
+                                    "name": "mode",
+                                    "number": 14,
+                                    "type": "TYPE_ENUM",
+                                    k_tname: f".{pkg}.OpenMode",
+                                    k_def: "OPEN_MODE_FAST",
+                                },
+                                {
+                                    "name": "palette",
+                                    "number": 15,
+                                    "label": "LABEL_REPEATED",
+                                    "type": "TYPE_ENUM",
+                                    k_tname: f".{pkg}.ClosedColor",
+                                },
+                                {
+                                    "name": "labels",
+                                    "number": 16,
+                                    "label": "LABEL_REPEATED",
+                                    "type": "TYPE_MESSAGE",
+                                    k_tname: f".{pkg}.Config.LabelsEntry",
+                                },
+                            ],
+                            k_nested: [
+                                {
+                                    "name": "LabelsEntry",
+                                    "options": {k_map_entry: True},
+                                    "field": [
+                                        {"name": "key", "number": 1, "type": "TYPE_STRING"},
+                                        {
+                                            "name": "value",
+                                            "number": 2,
+                                            "type": "TYPE_ENUM",
+                                            k_tname: f".{pkg}.ClosedMapEnum",
+                                        },
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    schema = om.load_schema_json(raw)
+    _assert_closed_and_defaults_rendering(schema, pkg)
+
+
+@pytest.mark.parametrize("edition_str", ["2023", "2024", "2026"])
+def test_editions_closed_enums_and_nonzero_defaults_live_protoc(
+    tmp_path: Path, edition_str: str
+) -> None:
+    protoc_bin = shutil.which("protoc")
+    if protoc_bin is None:
+        pytest.skip("protoc not installed")
+        return
+
+    pkg = f"demo.closeded{edition_str}"
+    proto_path = tmp_path / f"closed_{edition_str}.proto"
+    fds_pb = tmp_path / f"closed_{edition_str}.pb"
+    proto_path.write_text(_closed_and_defaults_proto(edition_str, pkg), encoding="utf-8")
+
+    proc = subprocess.run(
+        [protoc_bin, f"-I{tmp_path}", f"--descriptor_set_out={fds_pb}", str(proto_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"protoc failed:\n{proc.stderr}"
+
+    try:
+        from google.protobuf import descriptor_pb2, json_format
+    except ImportError:
+        pytest.skip("google.protobuf not installed")
+        return
+
+    fds = descriptor_pb2.FileDescriptorSet()
+    fds.ParseFromString(fds_pb.read_bytes())
+
+    for preserve_proto in (False, True):
+        raw_json = json_format.MessageToJson(fds, preserving_proto_field_name=preserve_proto)
+        schema = om.load_schema_json(raw_json)
+        _assert_closed_and_defaults_rendering(schema, pkg)
+
+
+def test_editions_rejected_features_synthetic() -> None:
+    rejected_cases: list[tuple[str, dict[str, Any], str]] = [
+        (
+            "legacy_required_feature",
+            {
+                "name": "req.proto",
+                "package": "rej.req",
+                "syntax": "editions",
+                "edition": "EDITION_2024",
+                "messageType": [
+                    {
+                        "name": "M",
+                        "field": [
+                            {
+                                "name": "x",
+                                "number": 1,
+                                "label": "LABEL_OPTIONAL",
+                                "type": "TYPE_INT32",
+                                "options": {"features": {"fieldPresence": "LEGACY_REQUIRED"}},
+                            }
+                        ],
+                    }
+                ],
+            },
+            "LEGACY_REQUIRED",
+        ),
+        (
+            "legacy_required_label",
+            {
+                "name": "req_label.proto",
+                "package": "rej.req2",
+                "syntax": "editions",
+                "edition": "EDITION_2023",
+                "messageType": [
+                    {
+                        "name": "M",
+                        "field": [
+                            {"name": "x", "number": 1, "label": "LABEL_REQUIRED", "type": "TYPE_INT32"}
+                        ],
+                    }
+                ],
+            },
+            "LEGACY_REQUIRED",
+        ),
+        (
+            "utf8_none_singular",
+            {
+                "name": "utf8.proto",
+                "package": "rej.u1",
+                "syntax": "editions",
+                "edition": "EDITION_2026",
+                "messageType": [
+                    {
+                        "name": "M",
+                        "field": [
+                            {
+                                "name": "s",
+                                "number": 1,
+                                "type": "TYPE_STRING",
+                                "options": {"features": {"utf8Validation": "NONE"}},
+                            }
+                        ],
+                    }
+                ],
+            },
+            "utf8_validation = NONE",
+        ),
+        (
+            "utf8_none_map_key_snake_case",
+            {
+                "name": "utf8_map.proto",
+                "package": "rej.u2",
+                "syntax": "editions",
+                "edition": "EDITION_2026",
+                "message_type": [
+                    {
+                        "name": "M",
+                        "field": [
+                            {
+                                "name": "m",
+                                "number": 1,
+                                "label": "LABEL_REPEATED",
+                                "type": "TYPE_MESSAGE",
+                                "type_name": ".rej.u2.M.MEntry",
+                                "options": {"features": {"utf8_validation": "NONE"}},
+                            }
+                        ],
+                        "nested_type": [
+                            {
+                                "name": "MEntry",
+                                "options": {"map_entry": True},
+                                "field": [
+                                    {"name": "key", "number": 1, "type": "TYPE_STRING"},
+                                    {"name": "value", "number": 2, "type": "TYPE_INT32"},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            },
+            "utf8_validation = NONE",
+        ),
+        (
+            "utf8_none_map_value_file_inherited",
+            {
+                "name": "utf8_map_val.proto",
+                "package": "rej.u3",
+                "syntax": "editions",
+                "edition": "EDITION_2024",
+                "options": {"features": {"utf8Validation": "NONE"}},
+                "messageType": [
+                    {
+                        "name": "M",
+                        "field": [
+                            {
+                                "name": "m",
+                                "number": 1,
+                                "label": "LABEL_REPEATED",
+                                "type": "TYPE_MESSAGE",
+                                "typeName": ".rej.u3.M.MEntry",
+                            }
+                        ],
+                        "nestedType": [
+                            {
+                                "name": "MEntry",
+                                "options": {"mapEntry": True},
+                                "field": [
+                                    {"name": "key", "number": 1, "type": "TYPE_INT32"},
+                                    {"name": "value", "number": 2, "type": "TYPE_STRING"},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            },
+            "utf8_validation = NONE",
+        ),
+        (
+            "message_extension_range",
+            {
+                "name": "ext_range.proto",
+                "package": "rej.e1",
+                "syntax": "editions",
+                "edition": "EDITION_2023",
+                "messageType": [
+                    {
+                        "name": "M",
+                        "field": [{"name": "x", "number": 1, "type": "TYPE_INT32"}],
+                        "extensionRange": [{"start": 100, "end": 200}],
+                    }
+                ],
+            },
+            "extensions are not supported",
+        ),
+        (
+            "file_non_option_extension",
+            {
+                "name": "ext.proto",
+                "package": "rej.e2",
+                "syntax": "editions",
+                "edition": "EDITION_2024",
+                "extension": [
+                    {
+                        "name": "ext_field",
+                        "extendee": ".rej.e2.Target",
+                        "number": 100,
+                        "type": "TYPE_INT32",
+                    }
+                ],
+                "messageType": [{"name": "M", "field": [{"name": "x", "number": 1, "type": "TYPE_INT32"}]}],
+            },
+            "extensions are not supported",
+        ),
+        (
+            "unsupported_edition_unstable",
+            {
+                "name": "unstable.proto",
+                "package": "rej.ed",
+                "syntax": "editions",
+                "edition": "EDITION_UNSTABLE",
+                "messageType": [{"name": "M", "field": [{"name": "x", "number": 1, "type": "TYPE_INT32"}]}],
+            },
+            "unsupported protobuf edition",
+        ),
+        (
+            "unsupported_future_edition_numeric",
+            {
+                "name": "future.proto",
+                "package": "rej.ed2",
+                "syntax": "editions",
+                "edition": 1003,
+                "messageType": [{"name": "M", "field": [{"name": "x", "number": 1, "type": "TYPE_INT32"}]}],
+            },
+            "unsupported protobuf edition",
+        ),
+    ]
+
+    for case_name, fdesc, match_re in rejected_cases:
+        with pytest.raises(ValueError, match=match_re):
+            om.load_schema_json(json.dumps({"file": [fdesc]}))
+        assert case_name  # keep pytest failure trace descriptive
+
+    # File-level utf8_validation = NONE is allowed when string fields override to VERIFY.
+    allowed_override = json.dumps(
+        {
+            "file": [
+                {
+                    "name": "ok.proto",
+                    "package": "ok.u1",
+                    "syntax": "editions",
+                    "edition": "EDITION_2026",
+                    "options": {"features": {"utf8Validation": "NONE"}},
+                    "messageType": [
+                        {
+                            "name": "M",
+                            "field": [
+                                {"name": "x", "number": 1, "type": "TYPE_INT32"},
+                                {
+                                    "name": "s",
+                                    "number": 2,
+                                    "type": "TYPE_STRING",
+                                    "options": {"features": {"utf8Validation": "VERIFY"}},
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    schema = om.load_schema_json(allowed_override)
+    assert "ok.u1.M" in schema.messages
+
+
+def test_editions_rejected_features_live_protoc(tmp_path: Path) -> None:
+    protoc_bin = shutil.which("protoc")
+    if protoc_bin is None:
+        pytest.skip("protoc not installed")
+        return
+    try:
+        from google.protobuf import descriptor_pb2, json_format
+    except ImportError:
+        pytest.skip("google.protobuf not installed")
+        return
+
+    cases = [
+        (
+            "legacy_required",
+            """edition = "2024";
+package rej.live.req;
+message M {
+  int32 x = 1 [features.field_presence = LEGACY_REQUIRED];
+}
+""",
+            "LEGACY_REQUIRED",
+        ),
+        (
+            "utf8_none_singular",
+            """edition = "2026";
+package rej.live.utf8;
+export message M {
+  string s = 1 [features.utf8_validation = NONE];
+}
+""",
+            "utf8_validation = NONE",
+        ),
+        (
+            "utf8_none_map",
+            """edition = "2026";
+package rej.live.utf8map;
+export message M {
+  map<string, int32> m = 1 [features.utf8_validation = NONE];
+}
+""",
+            "utf8_validation = NONE",
+        ),
+        (
+            "extension_range",
+            """edition = "2023";
+package rej.live.extrange;
+message M {
+  int32 x = 1;
+  extensions 100 to 199;
+}
+""",
+            "extensions are not supported",
+        ),
+        (
+            "non_option_extension",
+            """edition = "2024";
+package rej.live.ext;
+message Target { extensions 100 to 199; }
+extend Target { int32 ext_field = 100; }
+message M { int32 x = 1; }
+""",
+            "extensions are not supported",
+        ),
+    ]
+
+    for name, src, match_re in cases:
+        proto_path = tmp_path / f"{name}.proto"
+        fds_pb = tmp_path / f"{name}.pb"
+        proto_path.write_text(src, encoding="utf-8")
+        proc = subprocess.run(
+            [protoc_bin, f"-I{tmp_path}", f"--descriptor_set_out={fds_pb}", str(proto_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"protoc failed for {name}:\n{proc.stderr}"
+
+        fds = descriptor_pb2.FileDescriptorSet()
+        fds.ParseFromString(fds_pb.read_bytes())
+        for preserve_proto in (False, True):
+            raw_json = json_format.MessageToJson(fds, preserving_proto_field_name=preserve_proto)
+            with pytest.raises(ValueError, match=match_re):
+                om.load_schema_json(raw_json)
+
+    # Well-known google/protobuf/cpp_features.proto included via --include_imports must not trigger rejection.
+    cpp_proto = tmp_path / "cpp_opt.proto"
+    cpp_pb = tmp_path / "cpp_opt.pb"
+    cpp_proto.write_text(
+        """edition = "2026";
+package ok.cppfeat;
+import option "google/protobuf/cpp_features.proto";
+option features.(pb.cpp).string_type = VIEW;
+export message Item {
+  string name = 1;
+}
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            protoc_bin,
+            f"-I{tmp_path}",
+            "--include_imports",
+            f"--descriptor_set_out={cpp_pb}",
+            str(cpp_proto),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"protoc failed for cpp_opt:\n{proc.stderr}"
+    fds = descriptor_pb2.FileDescriptorSet()
+    fds.ParseFromString(cpp_pb.read_bytes())
+    schema = om.load_schema_json(json_format.MessageToJson(fds))
+    assert "ok.cppfeat.Item" in schema.messages

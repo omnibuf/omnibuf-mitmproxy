@@ -550,19 +550,94 @@ def _get_json_list(obj: dict[str, Any], camel_key: str, snake_key: str) -> list[
     return []
 
 
+_SUPPORTED_EDITIONS: frozenset[str | int] = frozenset(
+    {
+        "EDITION_2023",
+        "EDITION_2024",
+        "EDITION_2026",
+        1000,
+        1001,
+        1002,
+    }
+)
+
+
 def _is_editions_file(fdesc: dict[str, Any]) -> bool:
     if fdesc.get("syntax") == "editions":
         return True
     edition = fdesc.get("edition")
     if isinstance(edition, str):
-        return edition.startswith("EDITION_20")
+        return edition.startswith("EDITION_20") or edition == "EDITION_UNSTABLE"
     if isinstance(edition, int) and not isinstance(edition, bool):
         return edition >= 1000
     return False
 
 
+def _is_well_known_proto_file(fdesc: dict[str, Any]) -> bool:
+    name = fdesc.get("name")
+    return isinstance(name, str) and name.startswith("google/protobuf/")
+
+
+def _is_custom_descriptor_option_extension(ext: dict[str, Any]) -> bool:
+    extendee = _trim_dot(ext.get("extendee"))
+    if not extendee:
+        return False
+    prefix = "google.protobuf."
+    suffix = "Options"
+    if not (extendee.startswith(prefix) and extendee.endswith(suffix)):
+        return False
+    if len(extendee) <= len(prefix) + len(suffix):
+        return False
+    return "." not in extendee[len(prefix) :]
+
+
+def _get_features(obj: dict[str, Any]) -> dict[str, Any]:
+    opts = obj.get("options")
+    if not isinstance(opts, dict):
+        return {}
+    features = opts.get("features")
+    return features if isinstance(features, dict) else {}
+
+
+def _get_utf8_validation_override(obj: dict[str, Any]) -> str | None:
+    features = _get_features(obj)
+    val = features.get("utf8Validation")
+    if val is None:
+        val = features.get("utf8_validation")
+    if val in ("VERIFY", 2):
+        return "VERIFY"
+    if val in ("NONE", 3):
+        return "NONE"
+    return None
+
+
+def _get_field_presence_override(obj: dict[str, Any]) -> str | None:
+    features = _get_features(obj)
+    val = features.get("fieldPresence")
+    if val is None:
+        val = features.get("field_presence")
+    if val in ("EXPLICIT", 1):
+        return "EXPLICIT"
+    if val in ("IMPLICIT", 2):
+        return "IMPLICIT"
+    if val in ("LEGACY_REQUIRED", 3):
+        return "LEGACY_REQUIRED"
+    return None
+
+
 def _is_message_field_type(ftype: Any, is_editions: bool) -> bool:
     return ftype in ("TYPE_MESSAGE", 11) or (is_editions and ftype in ("TYPE_GROUP", 10))
+
+
+@dataclass(slots=True)
+class _MapEntryInfo:
+    val_msg: str | None = None
+    val_enum: str | None = None
+    key_is_string: bool = False
+    key_utf8_override: str | None = None
+    val_is_string: bool = False
+    val_utf8_override: str | None = None
+    entry_utf8_override: str | None = None
 
 
 def load_schema_json(raw_json: str) -> SchemaOverlay:
@@ -595,7 +670,8 @@ def load_schema_json(raw_json: str) -> SchemaOverlay:
         return overlay
 
     if isinstance(doc.get("file"), list):
-        map_entries: dict[str, tuple[str | None, str | None]] = {}
+        map_entries: dict[str, _MapEntryInfo] = {}
+        editions_map_checks: list[tuple[str, str, str]] = []
         fallback_root: str | None = None
 
         def index_enum(prefix: str, edesc: dict[str, Any]) -> None:
@@ -606,7 +682,14 @@ def load_schema_json(raw_json: str) -> SchemaOverlay:
                 if "number" in v and "name" in v
             }
 
-        def index_message(prefix: str, mdesc: dict[str, Any], is_editions: bool) -> None:
+        def index_message(
+            prefix: str,
+            mdesc: dict[str, Any],
+            is_editions: bool,
+            validate_editions: bool,
+            inherited_presence: str,
+            inherited_utf8: str,
+        ) -> None:
             nonlocal fallback_root
             full = f"{prefix}.{mdesc['name']}" if prefix else mdesc["name"]
             opts = mdesc.get("options")
@@ -614,28 +697,65 @@ def load_schema_json(raw_json: str) -> SchemaOverlay:
                 opts.get("mapEntry") or opts.get("map_entry")
             )
             if is_map_entry:
-                val_msg: str | None = None
-                val_enum: str | None = None
+                info = _MapEntryInfo(entry_utf8_override=_get_utf8_validation_override(mdesc))
                 for f in mdesc.get("field") or []:
-                    if int(f["number"]) == 2:
-                        ftype = f.get("type")
-                        tname = _trim_dot(f.get("typeName") or f.get("type_name"))
+                    fnum = int(f["number"])
+                    ftype = f.get("type")
+                    tname = _trim_dot(f.get("typeName") or f.get("type_name"))
+                    if fnum == 1:
+                        info.key_is_string = ftype in ("TYPE_STRING", 9)
+                        info.key_utf8_override = _get_utf8_validation_override(f)
+                    elif fnum == 2:
+                        info.val_is_string = ftype in ("TYPE_STRING", 9)
+                        info.val_utf8_override = _get_utf8_validation_override(f)
                         if _is_message_field_type(ftype, is_editions):
-                            val_msg = tname
+                            info.val_msg = tname
                         elif ftype in ("TYPE_ENUM", 14):
-                            val_enum = tname
-                        break
-                map_entries[full] = (val_msg, val_enum)
+                            info.val_enum = tname
+                map_entries[full] = info
                 return
+
+            msg_presence = _get_field_presence_override(mdesc) or inherited_presence
+            msg_utf8 = _get_utf8_validation_override(mdesc) or inherited_utf8
+
+            if validate_editions:
+                if _get_json_list(mdesc, "extensionRange", "extension_range"):
+                    raise ValueError(f"extensions are not supported ({full})")
+                for ext in mdesc.get("extension") or []:
+                    if not _is_custom_descriptor_option_extension(ext):
+                        ext_name = f"{full}.{ext.get('name', '')}"
+                        raise ValueError(f"extensions are not supported ({ext_name})")
 
             ftable: dict[int, FieldSchema] = {}
             for f in mdesc.get("field") or []:
                 fnum = int(f["number"])
+                fname = f.get("name")
                 ftype = f.get("type")
                 tname = _trim_dot(f.get("typeName") or f.get("type_name"))
+                is_msg_field = _is_message_field_type(ftype, is_editions)
+
+                if validate_editions:
+                    field_full = f"{full}.{fname}" if fname else f"{full}.#{fnum}"
+                    label = f.get("label")
+                    field_presence = _get_field_presence_override(f) or msg_presence
+                    field_utf8 = _get_utf8_validation_override(f) or msg_utf8
+                    if label in ("LABEL_REQUIRED", 2) or (
+                        label not in ("LABEL_REPEATED", 3)
+                        and field_presence == "LEGACY_REQUIRED"
+                    ):
+                        raise ValueError(
+                            f"LEGACY_REQUIRED field presence is not supported ({field_full})"
+                        )
+                    if ftype in ("TYPE_STRING", 9) and field_utf8 == "NONE":
+                        raise ValueError(
+                            f"utf8_validation = NONE is not supported ({field_full})"
+                        )
+                    if is_msg_field and tname:
+                        editions_map_checks.append((field_full, tname, field_utf8))
+
                 ftable[fnum] = FieldSchema(
-                    name=f.get("name"),
-                    message=tname if _is_message_field_type(ftype, is_editions) else None,
+                    name=fname,
+                    message=tname if is_msg_field else None,
                     enum=tname if ftype in ("TYPE_ENUM", 14) else None,
                 )
             overlay.messages[full] = ftable
@@ -647,23 +767,65 @@ def load_schema_json(raw_json: str) -> SchemaOverlay:
             for e in _get_json_list(mdesc, "enumType", "enum_type"):
                 index_enum(full, e)
             for nested in _get_json_list(mdesc, "nestedType", "nested_type"):
-                index_message(full, nested, is_editions)
+                index_message(
+                    full,
+                    nested,
+                    is_editions,
+                    validate_editions,
+                    msg_presence,
+                    msg_utf8,
+                )
 
         for fdesc in doc["file"]:
             pkg = fdesc.get("package") or ""
             is_editions = _is_editions_file(fdesc)
+            validate_editions = is_editions and not _is_well_known_proto_file(fdesc)
+            file_presence = "EXPLICIT"
+            file_utf8 = "VERIFY"
+            if validate_editions:
+                edition = fdesc.get("edition")
+                if edition not in _SUPPORTED_EDITIONS:
+                    fname_label = fdesc.get("name") or pkg or "<unknown>"
+                    raise ValueError(
+                        f"unsupported protobuf edition {edition!r} ({fname_label})"
+                    )
+                file_presence = _get_field_presence_override(fdesc) or "EXPLICIT"
+                file_utf8 = _get_utf8_validation_override(fdesc) or "VERIFY"
+                for ext in fdesc.get("extension") or []:
+                    if not _is_custom_descriptor_option_extension(ext):
+                        ext_name = f"{pkg}.{ext.get('name', '')}" if pkg else str(ext.get("name", ""))
+                        raise ValueError(f"extensions are not supported ({ext_name})")
             for e in _get_json_list(fdesc, "enumType", "enum_type"):
                 index_enum(pkg, e)
             for m in _get_json_list(fdesc, "messageType", "message_type"):
-                index_message(pkg, m, is_editions)
+                index_message(pkg, m, is_editions, validate_editions, file_presence, file_utf8)
 
         if overlay.root is None:
             overlay.root = fallback_root
+        if editions_map_checks and map_entries:
+            for field_full, entry_name, map_field_utf8 in editions_map_checks:
+                info = map_entries.get(entry_name)
+                if info is None:
+                    continue
+                if info.key_is_string:
+                    eff_key_utf8 = info.key_utf8_override or info.entry_utf8_override or map_field_utf8
+                    if eff_key_utf8 == "NONE":
+                        raise ValueError(
+                            f"utf8_validation = NONE is not supported ({field_full})"
+                        )
+                if info.val_is_string:
+                    eff_val_utf8 = info.val_utf8_override or info.entry_utf8_override or map_field_utf8
+                    if eff_val_utf8 == "NONE":
+                        raise ValueError(
+                            f"utf8_validation = NONE is not supported ({field_full})"
+                        )
         if map_entries:
             for ftable in overlay.messages.values():
                 for fschema in ftable.values():
                     if fschema.message and fschema.message in map_entries:
-                        fschema.message, fschema.enum = map_entries[fschema.message]
+                        entry = map_entries[fschema.message]
+                        fschema.message = entry.val_msg
+                        fschema.enum = entry.val_enum
         return overlay
 
     raise ValueError("unrecognized schema JSON format (expected 'messages' or 'file')")
