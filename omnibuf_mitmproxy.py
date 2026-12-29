@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 # ---------------------------------------------------------------------------
-# OmniBuf v1 DRAFT-1 wire constants & pure-Python schemaless decoder
+# OmniBuf v1 wire constants & pure-Python schemaless decoder
 # ---------------------------------------------------------------------------
 
 WIRE_UINT = 0
